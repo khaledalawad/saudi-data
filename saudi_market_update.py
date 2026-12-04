@@ -3,6 +3,7 @@
   data/saudi_prices.json
   data/saudi_prices_all.json
   data/saudi_history.json
+  data/saudi_history_4h.json
 """
 import json
 import os
@@ -17,7 +18,8 @@ import yfinance as yf
 OUT_DIR = "data"
 CACHE = os.path.join(OUT_DIR, "symbols_cache.json")
 HIST_FEATURED = "1y"
-HIST_OTHERS = "6mo"
+HIST_OTHERS = "1y"
+INTRADAY_PERIOD = "60d"
 BATCH = 25  # تقليل حجم الدفعة لتجنب حظر Yahoo أو سقوط البيانات
 
 # الأسهم المميزة لشريط الأسعار السريع
@@ -104,14 +106,14 @@ def build_market_data(codes, period, names, prices, history):
     for batch in chunks(codes, BATCH):
         ys = [("^TASI.SR" if c == "TASI" else c + ".SR") for c in batch]
         data = download(ys, period)
-        # أثناء جلسة تداول السعودية، نحاول جلب شموع 5 دقائق للسعر الأحدث.
-        # إذا لم تتوفر بيانات لحظية من Yahoo، نستخدم آخر إغلاق يومي صالح.
+        # أثناء الجلسة نطلب نافذة 5 أيام حتى لا تفشل الاستجابة بسبب ضيق نافذة اليوم الواحد.
+        # لا نعتمد شمعة intraday إلا إذا كانت حديثة فعلًا؛ نسجل المصدر عند الرجوع لليومي.
         ksa_now = dt.datetime.now(dt.timezone(dt.timedelta(hours=3)))
         is_trading_session = (
             ksa_now.isoweekday() in (7, 1, 2, 3, 4)
             and dt.time(10, 0) <= ksa_now.time().replace(tzinfo=None) <= dt.time(15, 0)
         )
-        live_data = download(ys, "1d", interval="5m") if is_trading_session else None
+        live_data = download(ys, "5d", interval="5m") if is_trading_session else None
 
         for c, y in zip(batch, ys):
             df = extract_ticker_df(data, y)
@@ -128,22 +130,29 @@ def build_market_data(codes, period, names, prices, history):
                 continue
 
             try:
-                # آخر إغلاق يومي مرجع لحساب التغير؛ السعر قد يأتي من أحدث شمعة 5 دقائق.
+                # آخر إغلاق يومي هو fallback، ولا نعرضه على أنه سعر لحظي.
                 daily_last = float(df["Close"].iloc[-1])
                 prev = float(df["Close"].iloc[-2]) if len(df) > 1 else daily_last
                 price = daily_last
                 as_of = str(df.index[-1].date())
+                price_source = "yahoo_daily_fallback"
+                live_age_minutes = None
 
                 live_df = extract_ticker_df(live_data, y)
                 if live_df is not None:
-                    live_ts = pd.Timestamp(live_df.index[-1])
-                    if live_ts.tzinfo is not None:
-                        live_day = live_ts.tz_convert("Asia/Riyadh").date()
-                    else:
-                        live_day = live_ts.date()
-                    if live_day == ksa_now.date():
-                        price = float(live_df["Close"].iloc[-1])
-                        as_of = live_ts.isoformat()
+                    live_df = live_df.dropna(subset=["Close"])
+                    if not live_df.empty:
+                        live_ts = pd.Timestamp(live_df.index[-1])
+                        live_ts = live_ts.tz_localize("Asia/Riyadh") if live_ts.tzinfo is None else live_ts.tz_convert("Asia/Riyadh")
+                        live_age_minutes = (pd.Timestamp(ksa_now) - live_ts).total_seconds() / 60
+                        if live_ts.date() == ksa_now.date() and -2 <= live_age_minutes <= 35:
+                            price = float(live_df["Close"].iloc[-1])
+                            as_of = live_ts.isoformat()
+                            price_source = "yahoo_5m"
+                        else:
+                            print(f"تنبيه: بيانات 5 دقائق قديمة لـ {c} ({live_ts.isoformat()})؛ سيُستخدم آخر إغلاق يومي.")
+                else:
+                    print(f"تنبيه: لا توجد شموع 5 دقائق حديثة لـ {c}؛ سيُستخدم آخر إغلاق يومي.")
 
                 chg = round((price - prev) / prev * 100, 2) if prev else 0.0
                 name = names.get(c, c)
@@ -153,7 +162,9 @@ def build_market_data(codes, period, names, prices, history):
                     "name": name,
                     "price": round(price, 2),
                     "change": chg,
-                    "as_of": as_of
+                    "as_of": as_of,
+                    "price_source": price_source,
+                    "live_age_minutes": round(live_age_minutes, 1) if price_source == "yahoo_5m" else None
                 }
 
                 history[c] = {
@@ -174,6 +185,50 @@ def build_market_data(codes, period, names, prices, history):
                 print(f"تعذّر معالجة {c}:", e)
 
         time.sleep(0.5)
+
+
+def build_4h_history(codes, names):
+    """Download hourly bars and aggregate them into intraday four-hour candles."""
+    result = {}
+    for batch in chunks(codes, BATCH):
+        ys = ["^TASI.SR" if c == "TASI" else c + ".SR" for c in batch]
+        data = download(ys, INTRADAY_PERIOD, interval="60m")
+        for c, y in zip(batch, ys):
+            df = extract_ticker_df(data, y)
+            if df is None:
+                continue
+            try:
+                work = df[["Open", "High", "Low", "Close", "Volume"]].copy()
+                idx = pd.DatetimeIndex(work.index)
+                if idx.tz is None:
+                    # Handle providers that strip timezone info from returned
+                    # timestamps: local session hours imply Riyadh time.
+                    tz = "Asia/Riyadh" if any(10 <= hour < 15 for hour in idx.hour) else "UTC"
+                    idx = idx.tz_localize(tz)
+                idx = idx.tz_convert("Asia/Riyadh")
+                work.index = idx
+                # Keep daily 4h blocks separate so bars never cross sessions.
+                work = work[(work.index.hour >= 10) & (work.index.hour < 15)]
+                if work.empty:
+                    continue
+                work["_day"] = work.index.strftime("%Y-%m-%d")
+                work["_block"] = ((work.index.hour - 10) // 4).astype(int)
+                candles = []
+                for (day, block), group in work.groupby(["_day", "_block"], sort=True):
+                    candles.append([
+                        day + ("T10:00:00+03:00" if block == 0 else "T14:00:00+03:00"),
+                        round(float(group["Open"].iloc[0]), 2),
+                        round(float(group["High"].max()), 2),
+                        round(float(group["Low"].min()), 2),
+                        round(float(group["Close"].iloc[-1]), 2),
+                        int(group["Volume"].fillna(0).sum())
+                    ])
+                if candles:
+                    result[c] = {"name": names.get(c, c), "candles": candles}
+            except Exception as e:
+                print(f"تعذّر تجهيز بيانات الأربع ساعات لـ {c}:", e)
+        time.sleep(0.5)
+    return result
 
 
 def main():
@@ -213,6 +268,14 @@ def main():
          
     dump(os.path.join(OUT_DIR, "saudi_history.json"),
          {"updated": now, "symbols": history})
+
+    print("جاري تجهيز بيانات الأربع ساعات...")
+    history_4h = build_4h_history(feat + others, names)
+    if history_4h:
+        dump(os.path.join(OUT_DIR, "saudi_history_4h.json"),
+             {"updated": now, "interval": "4h", "symbols": history_4h})
+    else:
+        print("لم تتوفر بيانات الأربع ساعات؛ لم يتم استبدال الملف السابق.")
 
     print(f"تم بنجاح تحديث {len(prices)} شركة — التوقيت: {now}")
 
