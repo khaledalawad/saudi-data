@@ -60,6 +60,19 @@ def download(tickers, period, interval="1d"):
     return None
 
 
+def to_riyadh_timestamp(value, reference):
+    """Normalize Yahoo timestamps; infer the closest zone if Yahoo omits it."""
+    stamp = pd.Timestamp(value)
+    if stamp.tzinfo is not None:
+        return stamp.tz_convert("Asia/Riyadh")
+    # Yahoo normally returns an exchange timezone. Some responses are naive;
+    # compare both plausible interpretations to the known Riyadh clock.
+    as_riyadh = stamp.tz_localize("Asia/Riyadh")
+    as_utc = stamp.tz_localize("UTC").tz_convert("Asia/Riyadh")
+    ref = pd.Timestamp(reference).tz_convert("Asia/Riyadh")
+    return min((as_riyadh, as_utc), key=lambda candidate: abs((ref - candidate).total_seconds()))
+
+
 def extract_ticker_df(data, ysym):
     """استخراج DataFrame لسهم معين بشكل متوافق تماماً مع جميع إصدارات yfinance"""
     if data is None or getattr(data, "empty", True):
@@ -106,14 +119,15 @@ def build_market_data(codes, period, names, prices, history):
     for batch in chunks(codes, BATCH):
         ys = [("^TASI.SR" if c == "TASI" else c + ".SR") for c in batch]
         data = download(ys, period)
-        # أثناء الجلسة نطلب نافذة 5 أيام حتى لا تفشل الاستجابة بسبب ضيق نافذة اليوم الواحد.
-        # لا نعتمد شمعة intraday إلا إذا كانت حديثة فعلًا؛ نسجل المصدر عند الرجوع لليومي.
+        # نطلب نافذة 5 أيام حتى نلتقط سعر اليوم بعد الإغلاق أيضًا، عندما يتأخر
+        # تحديث شمعة اليوم من مصدر Yahoo اليومي.
         ksa_now = dt.datetime.now(dt.timezone(dt.timedelta(hours=3)))
         is_trading_session = (
             ksa_now.isoweekday() in (7, 1, 2, 3, 4)
             and dt.time(10, 0) <= ksa_now.time().replace(tzinfo=None) <= dt.time(15, 0)
         )
-        live_data = download(ys, "5d", interval="5m") if is_trading_session else None
+        is_trading_day = ksa_now.isoweekday() in (7, 1, 2, 3, 4)
+        live_data = download(ys, "5d", interval="5m") if is_trading_day else None
 
         for c, y in zip(batch, ys):
             df = extract_ticker_df(data, y)
@@ -142,10 +156,13 @@ def build_market_data(codes, period, names, prices, history):
                 if live_df is not None:
                     live_df = live_df.dropna(subset=["Close"])
                     if not live_df.empty:
-                        live_ts = pd.Timestamp(live_df.index[-1])
-                        live_ts = live_ts.tz_localize("Asia/Riyadh") if live_ts.tzinfo is None else live_ts.tz_convert("Asia/Riyadh")
+                        live_ts = to_riyadh_timestamp(live_df.index[-1], ksa_now)
                         live_age_minutes = (pd.Timestamp(ksa_now) - live_ts).total_seconds() / 60
-                        if live_ts.date() == ksa_now.date() and -2 <= live_age_minutes <= 35:
+                        bar_time = live_ts.time().replace(tzinfo=None)
+                        is_today_session_bar = live_ts.date() == ksa_now.date() and dt.time(10, 0) <= bar_time <= dt.time(15, 20)
+                        fresh_during_session = is_trading_session and is_today_session_bar and -2 <= live_age_minutes <= 35
+                        latest_today_after_close = is_trading_day and not is_trading_session and is_today_session_bar and -2 <= live_age_minutes <= 600
+                        if fresh_during_session or latest_today_after_close:
                             price = float(live_df["Close"].iloc[-1])
                             as_of = live_ts.isoformat()
                             price_source = "yahoo_5m"
