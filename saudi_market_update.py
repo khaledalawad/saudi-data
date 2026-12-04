@@ -119,6 +119,8 @@ def build_market_data(codes, period, names, prices, history):
     for batch in chunks(codes, BATCH):
         ys = [("^TASI.SR" if c == "TASI" else c + ".SR") for c in batch]
         data = download(ys, period)
+              # إعادة طلب آخر الشموع اليومية حتى لا تبقى الأسعار على يوم تداول أقدم
+        recent_data = download(ys, "5d", interval="1d")
         # نطلب نافذة 5 أيام حتى نلتقط سعر اليوم بعد الإغلاق أيضًا، عندما يتأخر
         # تحديث شمعة اليوم من مصدر Yahoo اليومي.
         ksa_now = dt.datetime.now(dt.timezone(dt.timedelta(hours=3)))
@@ -131,6 +133,13 @@ def build_market_data(codes, period, names, prices, history):
 
         for c, y in zip(batch, ys):
             df = extract_ticker_df(data, y)
+                      # اعتمد أحدث يوم متاح من الطلب القصير إن كان أحدث من البيانات الأساسية
+            recent_df = extract_ticker_df(recent_data, y)
+            if recent_df is not None:
+                recent_date = pd.Timestamp(recent_df.index[-1]).date()
+                current_date = pd.Timestamp(df.index[-1]).date() if df is not None else None
+                if current_date is None or recent_date > current_date:
+                    df = recent_df
             
             # محاولة احتياطية فردية إذا سقط السهم في الدفعة
             if df is None:
